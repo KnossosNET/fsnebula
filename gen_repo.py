@@ -1,6 +1,6 @@
 import os.path
-import json
 from app import app
+from app.catalog import write_catalog
 from app.models import Mod
 from app.controllers.mod import render_mod_list
 
@@ -25,12 +25,12 @@ try:
     mods = Mod.objects.exclude(*exclude_fields).select_related(4)
     repo = render_mod_list(mods)
 
-    with open(repo_path, 'w') as stream:
-        json.dump({'mods': repo}, stream) # , seperator=(',',':'))
+    write_catalog(repo_path, {'mods': repo})
 except Exception:
-    print('Failed to update repository data!')
+    app.logger.exception('Failed to update legacy repository data')
+    raise
 else:
     print('Repo update complete.')
-
-os.unlink(lock_path)
-os.unlink(update_required)
+    os.unlink(update_required)
+finally:
+    os.unlink(lock_path)

@@ -1,16 +1,23 @@
 import os.path
 import json
 import time
+import hashlib
 import semantic_version
 import requests
 from datetime import datetime
 from email.message import EmailMessage
 from urllib.parse import urlparse
 from flask import request, jsonify, abort, url_for, render_template
-from mongoengine.errors import ValidationError
+from mongoengine.errors import NotUniqueError, ValidationError
 
 from .. import app
+from ..catalog import generate_repo_v2, write_catalog
+from ..filelock import storage_lock
 from ..helpers import verify_token, send_mail
+from ..mod_metadata import (
+    DLC_TYPE, TAG_TYPES, normalize_tags, reserved_mod_id, tag_string,
+    validate_archive_sizes, validate_dlc_id, validate_dlc_parent, validate_dlc_release, validate_dlc_tile
+)
 from ..models import (
     Dependency, Executable, ModArchive, ModFile, Package, ModRelease, Mod, UploadedFile, TeamMember, User,
     TEAM_OWNER, TEAM_MANAGER, TEAM_UPLOADER, TEAM_TESTER
@@ -23,173 +30,109 @@ def check_mod_id():
     if not user:
         abort(403)
 
-    mod = Mod.objects(mid=request.form['id']).first()
-    return jsonify(result=not mod)
+    mid = request.form['id']
+    return jsonify(result=not reserved_mod_id(mid) and not Mod.objects(mid=mid).first())
 
 
 @app.route('/api/1/mod/create', methods={'POST'})
 def create_mod():
-    user = verify_token()
-    if not user:
-        abort(403)
-
-    meta = request.get_json()
-    if not meta:
-        abort(400)
-
-    first_rel = None
-    if meta.get('first_release'):
-        try:
-            first_rel = datetime.strptime(meta['first_release'], '%Y-%m-%d')
-        except ValueError:
-            pass
-
-    if not first_rel:
-        first_rel = datetime.now()
-
-    mod = Mod(mid=meta['id'],
-              title=meta['title'],
-              type=meta['type'],
-              parent=meta.get('parent', 'FS2'),
-              first_release=first_rel,
-              team=[TeamMember(user=user, role=TEAM_OWNER)])
-
-    for prop in ('logo', 'tile'):
-        if meta[prop] != '':
-            image = UploadedFile.objects(checksum=meta[prop]).first()
-
-            if image:
-                image.make_permanent()
-                setattr(mod, prop, image.checksum)
-
-    try:
-        mod.save(True)
-    except ValueError:
-        app.logger.exception('Failed to store new mod!')
-        return jsonify(result=False)
-
-    return jsonify(result=True)
+    return _write_mod(create_only=True)
 
 
 @app.route('/api/1/mod/update', methods={'POST'})
 def update_mod():
-    user = verify_token()
-    if not user:
-        abort(403)
-
-    meta = request.get_json()
-    if not meta:
-        abort(400)
-
-    mod = Mod.objects(mid=meta['id']).first()
-    if not mod:
-        abort(404)
-
-    role = None
-    for member in mod.team:
-        if member.user == user:
-            role = member.role
-            break
-
-    if role is None or role > TEAM_UPLOADER:
-        return jsonify(result=False, reason='unauthorized')
-
-    if meta.get('first_release'):
-        try:
-            mod.first_release = datetime.strptime(meta['first_release'], '%Y-%m-%d')
-        except ValueError:
-            pass
-
-    mod.title = meta['title']
-
-    for prop in ('logo', 'tile'):
-        if meta[prop] != '':
-            image = UploadedFile.objects(checksum=meta[prop]).first()
-
-            if image:
-                image.make_permanent()
-                setattr(mod, prop, image.checksum)
-            else:
-                setattr(mod, prop, None)
-        else:
-            setattr(mod, prop, None)
-
-    mod.save()
-    return jsonify(result=True)
+    return _write_mod(update_only=True)
 
 
 @app.route('/api/1/mod/create_or_update', methods={'POST'})
 def create_or_update_mod():
+    return _write_mod()
+
+
+def _write_mod(create_only=False, update_only=False):
     user = verify_token()
     if not user:
         abort(403)
 
     meta = request.get_json()
-
-    if not meta:
+    if not isinstance(meta, dict) or not isinstance(meta.get('id'), str) or not meta['id']:
         abort(400)
+
+    mod = Mod.objects(mid=meta['id']).first()
+    creating = mod is None
+    if update_only and creating:
+        abort(404)
+    if creating:
+        if reserved_mod_id(meta['id']):
+            return jsonify(result=False, reason='reserved id')
+    else:
+        if create_only:
+            return jsonify(result=False, reason='duplicated id')
+        if not any(member.to_mongo()['user'] == user.pk and member.role <= TEAM_UPLOADER
+                   for member in mod.team):
+            return jsonify(result=False, reason='unauthorized')
 
     first_rel = None
     if meta.get('first_release'):
         try:
             first_rel = datetime.strptime(meta['first_release'], '%Y-%m-%d')
-        except ValueError:
+        except (ValueError, TypeError):
             pass
 
-    mod = Mod.objects(mid=meta['id']).first()
-    if not mod:
-        if not first_rel:
-            first_rel = datetime.now()
-
-        mod = Mod(mid=meta['id'],
-                  title=meta['title'],
-                  type=meta['type'],
-                  parent=meta.get('parent', 'FS2'),
-                  first_release=first_rel,
+    if creating:
+        if not isinstance(meta.get('type'), str) or not meta['type']:
+            return jsonify(result=False, reason='invalid mod type')
+        mod = Mod(mid=meta['id'], type=meta.get('type'), parent=meta.get('parent', 'FS2'),
+                  first_release=first_rel or datetime.now(),
                   team=[TeamMember(user=user, role=TEAM_OWNER)])
     else:
-        role = None
-        for member in mod.team:
-            if member.user == user:
-                role = member.role
-                break
-
-        if role is None or role > TEAM_UPLOADER:
-            return jsonify(result=False, reason='unauthorized')
-
+        requested_type = meta.get('type', mod.type)
+        if requested_type != mod.type and DLC_TYPE in (requested_type, mod.type):
+            return jsonify(result=False, reason='cannot change DLC type')
         if first_rel:
             mod.first_release = first_rel
 
-        mod.title = meta['title']
-
-    for prop in ('logo', 'tile'):
-        if meta[prop] != '':
-            image = UploadedFile.objects(checksum=meta[prop]).first()
-
-            if image:
-                image.make_permanent()
-                setattr(mod, prop, image.checksum)
-            else:
-                setattr(mod, prop, None)
-        else:
-            setattr(mod, prop, None)
-
+    mod.title = meta.get('title')
     try:
-        mod.save()
-    except ValueError:
-        app.logger.exception('Failed to store new mod!')
-        return jsonify(result=False)
+        if 'tags' in meta and mod.type in TAG_TYPES:
+            mod.tags = normalize_tags(meta['tags'])
+        if mod.type == DLC_TYPE:
+            if creating:
+                validate_dlc_id(mod.mid)
+                validate_dlc_parent(meta.get('parent'), user)
+            elif 'parent' in meta and meta['parent'] != mod.parent:
+                raise ValueError('cannot change DLC parent')
+            if any(meta.get(field) for field in ('logo', 'banner', 'cmdline', 'mod_flag', 'custom_build')):
+                raise ValueError('unsupported DLC metadata')
+            if meta.get('tile') and meta['tile'] != mod.tile:
+                validate_dlc_tile(meta['tile'])
+
+        for prop in ('logo', 'tile'):
+            if prop in meta:
+                image = UploadedFile.objects(checksum=meta[prop]).first() if meta[prop] else None
+                if image:
+                    image.make_permanent()
+                setattr(mod, prop, image.checksum if image else None)
+        mod.save(force_insert=creating)
+    except (ValueError, ValidationError, NotUniqueError) as exc:
+        return jsonify(result=False, reason=str(exc))
+
+    if not creating:
+        if ModRelease.objects(mod=mod, hidden=False, private=False).only('id').first():
+            generate_repo()
+        if ModRelease.objects(mod=mod, hidden=False, private=True).only('id').first():
+            generate_private_repo(mod)
 
     return jsonify(result=True)
 
 
-def _do_preflight(save=False, ignore_duplicate=False):
+def _release_request():
     user = verify_token()
     if not user:
         abort(403)
 
     meta = request.get_json()
-    if not meta:
+    if not isinstance(meta, dict) or not isinstance(meta.get('id'), str) or not isinstance(meta.get('version'), str):
         abort(400)
 
     mod = Mod.objects(mid=meta['id']).first()
@@ -202,10 +145,22 @@ def _do_preflight(save=False, ignore_duplicate=False):
             role = member.role
             break
 
-    if role is None or role > TEAM_UPLOADER:
-        return meta, mod, None, user, 'unauthorized'
+    return meta, mod, user, 'unauthorized' if role is None or role > TEAM_UPLOADER else None
 
-    if meta.get('chunked_upload', False):
+
+def _do_preflight(save=False, ignore_duplicate=False, release_request=None):
+    meta, mod, user, error = release_request or _release_request()
+    if error:
+        return meta, mod, None, user, error
+
+    try:
+        if mod.type == DLC_TYPE:
+            validate_dlc_release(mod, meta, user)
+        validate_archive_sizes(meta)
+    except ValueError as exc:
+        return meta, mod, None, user, str(exc)
+
+    if meta.get('chunked_upload', False) and mod.type != DLC_TYPE:
         release = ModRelease.objects(mod=mod, version=meta['version'], hidden=True).first()
         if release:
             return meta, mod, release, user, None
@@ -219,7 +174,7 @@ def _do_preflight(save=False, ignore_duplicate=False):
         notes=meta.get('notes', ''),
         last_update=datetime.now(),
         cmdline=meta.get('cmdline', ''),
-        mod_flag=meta.get('mod_flag', ''),
+        mod_flag=meta.get('mod_flag') or [],
         private=meta.get('private', False),
         hidden=meta.get('chunked_upload', False))
 
@@ -285,7 +240,7 @@ def preflight_release():
 
 
 def announce_release(release, mod):
-    if not app.config['DISCORD_WEBHOOK']:
+    if mod.type == DLC_TYPE or not app.config['DISCORD_WEBHOOK']:
         return
 
     try:
@@ -323,12 +278,28 @@ def announce_release(release, mod):
 
 @app.route('/api/1/mod/release', methods={'POST'})
 def create_release():
-    meta, mod, release, user, error = _do_preflight(save=True)
+    release_request = _release_request()
+    _, mod, _, error = release_request
+    if mod.type == DLC_TYPE and not error:
+        key = hashlib.sha256(mod.mid.encode('utf-8')).hexdigest()
+        path = os.path.join(app.config['FILE_STORAGE'], 'release-locks', key)
+        with storage_lock(path):
+            return _create_release(release_request)
+    return _create_release(release_request)
+
+
+def _create_release(release_request):
+    meta, mod, release, user, error = _do_preflight(save=True, release_request=release_request)
     if error:
         app.logger.error('Rejecting release for mod %s due to %s', mod.mid, error)
         return jsonify(result=False, reason=error)
 
-    files = []
+    is_dlc = mod.type == DLC_TYPE
+    if is_dlc and meta.get('chunked_upload') and meta.get('chunks') != ['core']:
+        return jsonify(result=False, reason='DLC chunk list must contain only core')
+
+    files = {}
+    packages = []
     for pmeta in meta['packages']:
         pkg = Package(
             name=pmeta['name'],
@@ -346,7 +317,6 @@ def create_release():
             exe = Executable(file=emeta['file'], label=emeta['label'])
             pkg.executables.append(exe)
 
-        check_map = {}
         for ameta in pmeta['files']:
             if ameta['checksum'][0] != 'sha256':
                 app.logger.error('Unsupported checksum for mod %s found: %s', mod.mid, ameta['checksum'][0])
@@ -355,7 +325,8 @@ def create_release():
             archive = ModArchive(filename=ameta['filename'],
                                  dest=ameta['dest'],
                                  checksum=ameta['checksum'][1],
-                                 filesize=ameta['filesize'])
+                                 filesize=ameta['filesize'],
+                                 extractedsize=ameta.get('extractedsize'))
 
             if 'urls' in ameta:
                 if user.username not in app.config['URLS_FOR']:
@@ -376,7 +347,7 @@ def create_release():
                 #        file = orig
                 #        archive.checksum = orig.checksum
 
-                files.append(file)
+                files[file.checksum] = file
 
             pkg.files.append(archive)
 
@@ -395,7 +366,12 @@ def create_release():
 
             pkg.filelist.append(file)
 
-        release.packages.append(pkg)
+        packages.append(pkg)
+
+    if is_dlc:
+        release.packages = packages
+    else:
+        release.packages.extend(packages)
 
     if meta.get('chunked_upload', False):
         pkg_names = set([pkg.name for pkg in release.packages])
@@ -404,16 +380,16 @@ def create_release():
             release.hidden = False
 
     try:
+        if is_dlc:
+            release.validate()
+            _publish_archives(files.values(), mod)
         release.save()
     except ValidationError as exc:
         app.logger.error('Failed to save release for mod %s due to %s', mod.mid, exc)
         return jsonify(result=False, reason=str(exc))
 
-    for file in files:
-        if not file.mod:
-            file.mod = mod
-
-        file.make_permanent()
+    if not is_dlc:
+        _publish_archives(files.values(), mod)
 
     if not release.hidden:
         if release.private:
@@ -428,6 +404,13 @@ def create_release():
     return jsonify(result=True)
 
 
+def _publish_archives(files, mod):
+    for file in files:
+        if not file.mod:
+            file.mod = mod
+        file.make_permanent()
+
+
 @app.route('/api/1/mod/release/update', methods={'POST'})
 def update_release():
     meta, mod, release, user, error = _do_preflight(save=True, ignore_duplicate=True)
@@ -437,6 +420,11 @@ def update_release():
     old_rel = ModRelease.objects(mod=mod, version=release.version).first()
     if not old_rel:
         return jsonify(result=False, reason='release missing')
+
+    if mod.type == DLC_TYPE:
+        release.hidden = old_rel.hidden
+        if len(old_rel.packages) != 1 or old_rel.packages[0].name != 'core':
+            return jsonify(result=False, reason='DLC release has no valid core package')
 
     pkg_meta = {}
     for pmeta in meta['packages']:
@@ -449,19 +437,19 @@ def update_release():
         pmeta = pkg_meta[pkg.name]
 
         # Update everything except for files and filelist
-        pkg.notes = pmeta['notes']
-        pkg.status = pmeta['status']
-        pkg.environment = pmeta['environment']
+        pkg.notes = pmeta.get('notes', '')
+        pkg.status = pmeta.get('status', 'recommended')
+        pkg.environment = pmeta.get('environment', '')
         pkg.folder = pmeta.get('folder', None)
-        pkg.is_vp = pmeta['is_vp']
+        pkg.is_vp = pmeta.get('is_vp', False)
         pkg.dependencies = []
         pkg.executables = []
 
-        for dmeta in pmeta['dependencies']:
+        for dmeta in pmeta.get('dependencies', []):
             dep = Dependency(id=dmeta['id'], version=dmeta.get('version', None), packages=dmeta.get('packages', []))
             pkg.dependencies.append(dep)
 
-        for emeta in pmeta['executables']:
+        for emeta in pmeta.get('executables', []):
             exe = Executable(file=emeta['file'], label=emeta['label'])
             pkg.executables.append(exe)
 
@@ -473,6 +461,8 @@ def update_release():
 
     if release.private:
         generate_private_repo(mod)
+        if not old_rel.private and not old_rel.hidden:
+            generate_repo()
     else:
         clear_private_repo_cache(mod)
         generate_repo()
@@ -697,7 +687,7 @@ def get_mod_json(mid, version):
         return jsonify(result=False, reason='invalid_version_string')
 
     try:
-        repo = render_mod_list([mod], False, False, cond)
+        repo = render_mod_list([mod], extra_cond=cond, include_dlc=True, manifest=True)
 
         if len(repo) < 1:
             return jsonify(result=False, reason='not_found')
@@ -717,14 +707,12 @@ def get_mod_json(mid, version):
 @app.route('/api/1/mod/rebuild_repo', methods={'GET'})
 def rebuild_repo():
     # TODO Access check
-    generate_repo()
-
-    return jsonify(result=True)
+    return jsonify(result=generate_repo())
 
 
 @app.route('/mods', methods={'GET'})
 def list_mods():
-    mods = Mod.objects.only('title', 'mid').select_related()
+    mods = Mod.objects(type__ne=DLC_TYPE).only('title', 'mid').select_related()
     rels = ModRelease.objects(hidden=False, private=False, mod__in=mods).only('mod').all()
     visible = set([rel.mod.id for rel in rels])
     results = []
@@ -741,7 +729,7 @@ def list_mods():
 @app.route('/mod/<mid>/<version>', methods={'GET'})
 def view_mod(mid, version=None):
     mod = Mod.objects(mid=mid).first()
-    if not mod:
+    if not mod or mod.type == DLC_TYPE:
         abort(404)
 
     cond = {
@@ -835,10 +823,11 @@ def private_repo():
         }
     }).select_related()
 
-    #app.logger.info('Private for: %s' % user.username)
-
+    include_dlc = request.args.get('include_dlc') == '1'
     repo = []
     for mod in mods:
+        if mod.type == DLC_TYPE and not include_dlc:
+            continue
         repo_path = os.path.join(app.config['FILE_STORAGE'], 'cache', 'mod_%s.json' % mod.id)
         #app.logger.info('Adding %s (%s)...' % (mod.title, mod.id))
 
@@ -850,9 +839,9 @@ def private_repo():
 
             #app.logger.info('Now %d releases.' % len(repo))
         else:
-            rels = json.dumps(render_mod_list([mod], private=True), separators=(',',':'))
-            with open(repo_path, 'w') as stream:
-                stream.write(rels)
+            entries = render_mod_list([mod], private=True, include_dlc=include_dlc, manifest=True)
+            rels = json.dumps(entries, separators=(',', ':'))
+            write_catalog(repo_path, entries, public=False)
 
             content = rels[1:-1]
             if content != '':
@@ -882,6 +871,8 @@ def private_repo_v2():
 
     repo = []
     for mod in mods:
+        if mod.type == DLC_TYPE:
+            continue
         repo_path = os.path.join(app.config['FILE_STORAGE'], 'cache', 'mod2_%s.json' % mod.id)
 
         if os.path.isfile(repo_path):
@@ -938,12 +929,13 @@ def get_dl_mirrors():
     return jsonify(result=app.config['DL_MIRRORS'])
 
 
-def render_mod_list(mods, private=False, no_chksum=False, extra_cond={}):
+def render_mod_list(mods, private=False, no_chksum=False, extra_cond=None, include_dlc=False, manifest=False):
+    mods = [mod for mod in mods if include_dlc or mod.type != DLC_TYPE]
     repo = []
     files = {}
     rel_map = {}
 
-    for rel in ModRelease.objects(hidden=False, private=private, mod__in=mods, **extra_cond).select_related(4):
+    for rel in ModRelease.objects(hidden=False, private=private, mod__in=mods, **(extra_cond or {})).select_related(4):
         rel_map.setdefault(rel.mod.id, []).append(rel)
 
     # Retrieve all file references in a single query
@@ -1022,6 +1014,9 @@ def render_mod_list(mods, private=False, no_chksum=False, extra_cond={}):
                 'packages': []
             }
 
+            if manifest and mod.type in TAG_TYPES:
+                rmeta['tags'] = tag_string(mod)
+
             for prop in ('screenshots', 'attachments'):
                 for chk in getattr(rel, prop):
                     if '://' in chk:
@@ -1073,6 +1068,8 @@ def render_mod_list(mods, private=False, no_chksum=False, extra_cond={}):
                         'checksum': ('sha256', archive.checksum),
                         'filesize': archive.filesize,
                     }
+                    if manifest and archive.extractedsize is not None:
+                        file['extractedsize'] = archive.extractedsize
 
                     if not archive.urls:
                         file['urls'] = arfile.get_urls()
@@ -1100,6 +1097,7 @@ def render_mod_list(mods, private=False, no_chksum=False, extra_cond={}):
 
 
 def render_mod_list_minimal(mods):
+    mods = [mod for mod in mods if mod.type != DLC_TYPE]
     repo = []
     files = {}
     rel_map = {}
@@ -1150,9 +1148,18 @@ def render_mod_list_minimal(mods):
 
 
 def generate_repo():
+    minimal_ok = _generate_repo_minimal()
+    try:
+        generate_repo_v2()
+    except (OSError, ValueError):
+        app.logger.exception('Failed to update repo_v2.json')
+        return False
+    return minimal_ok
+
+
+def _generate_repo_minimal():
     repo_min_path = os.path.join(app.config['FILE_STORAGE'], 'public', 'repo_minimal.json')
     lock_path = repo_min_path + '.lock'
-    tmp_path = repo_min_path + '.tmp'
     LOCK_TIMEOUT = 600  # 10 minutes
 
     if os.path.isfile(lock_path):
@@ -1163,7 +1170,7 @@ def generate_repo():
 
         if lock_age < LOCK_TIMEOUT:
             app.logger.error('Skipping repo update because another update is already in progress!')
-            return
+            return False
         else:
             app.logger.warning('Removing stale lock file (age: %.0f seconds).' % lock_age)
             try:
@@ -1176,7 +1183,7 @@ def generate_repo():
         os.close(fd)
     except FileExistsError:
         app.logger.error('Skipping repo update because another update is already in progress!')
-        return
+        return False
 
     app.logger.info('Updating repo...')
 
@@ -1188,17 +1195,12 @@ def generate_repo():
         # minimal repo list
         repo = render_mod_list_minimal(mods)
 
-        with open(tmp_path, 'w') as stream:
-            json.dump({'mods': repo}, stream)
-
-        os.replace(tmp_path, repo_min_path)
+        write_catalog(repo_min_path, {'mods': repo})
+        return True
 
     except Exception:
         app.logger.exception('Failed to update repository data!')
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        return False
 
     finally:
         # flag big repo as needing an update
@@ -1225,7 +1227,7 @@ def generate_private_repo(mod):
     app.logger.info('Updating mod %s repo...' % mod.mid)
 
     try:
-        repo = render_mod_list([mod], private=True)
+        repo = render_mod_list([mod], private=True, include_dlc=True, manifest=True)
 
         tmp_path = repo_path + '.tmp'
         with open(tmp_path, 'w') as stream:

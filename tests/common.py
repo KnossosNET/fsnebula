@@ -68,7 +68,8 @@ with open(CFG, 'w') as stream:
         "URLS_FOR = []\n"
         "DISCORD_WEBHOOK = None\nDISCORD_NICK = 'Nebula'\n"
         "IMAGE_SERVER = 'https://img.example.invalid'\n"
-        "DL_MIRRORS = ['https://dl.example.invalid/storage']\n" % (MONGO, UPLOADS)
+        "DL_MIRRORS = ['https://dl.example.invalid/storage']\n"
+        "COLD_MIRRORS = ['https://cold.example.invalid/storage']\n" % (MONGO, UPLOADS)
     )
 
 os.environ['NEBULA_SETTINGS'] = CFG
