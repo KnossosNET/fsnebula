@@ -53,7 +53,8 @@ def _write_repo_v2(path):
     indexed_ids = set()
     public_releases = ModRelease.objects(private=False, hidden=False, mod__in=list(mods.values()))
     for release in public_releases.only('mod', 'version', 'last_update', 'stability',
-                                        'packages.name', 'packages.environment', 'packages.dependencies.id').no_cache():
+                                        'packages.name', 'packages.environment', 'packages.dependencies.id',
+                                        'packages.dependencies.version').no_cache():
         mod = mods[release.mod.pk]
         entry = {
             'id': mod.mid,
@@ -68,7 +69,8 @@ def _write_repo_v2(path):
             core = next((package for package in release.packages if package.name == 'core'), None)
             if core is None:
                 continue
-            entry['compatibility'] = list(dict.fromkeys(target.id for target in core.dependencies))
+            entry['compatibility'] = list(dict.fromkeys(
+                f'{target.id} {target.version}' if target.version else target.id for target in core.dependencies))
         catalog[groups[mod.type]].append(entry)
         indexed_ids.add(mod.mid)
 
