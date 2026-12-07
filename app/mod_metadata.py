@@ -13,6 +13,11 @@ RETAIL_ROOT = 'FS2'
 DLC_TYPE = 'dlc'
 MAX_ARCHIVE_SIZE = 2**63 - 1
 MAX_TILE_SIZE = 307200
+DLC_VERSION_LIMIT = 32  # Dependency.version
+_NUMBER = r'(?:0|[1-9][0-9]*)'
+_IDENTIFIERS = r'[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
+_VERSION = rf'{_NUMBER}\.{_NUMBER}\.{_NUMBER}(?:-(?P<pre>{_IDENTIFIERS}))?(?:\+{_IDENTIFIERS})?'
+_DLC_VERSION_TERM = re.compile(rf'\s*(?P<op>==|>=|<=|=|>|<|~)?\s*(?P<version>{_VERSION})(?=\s|\Z)')
 
 
 def normalize_tags(value):
@@ -105,7 +110,7 @@ def validate_dlc_release(mod, meta, user):
         if not isinstance(selector, dict) or selector.keys() - {'id', 'version', 'packages'}:
             raise ValueError('invalid DLC target')
         mid = selector.get('id')
-        if (not isinstance(mid, str) or not mid or mid in targets or selector.get('version') is not None
+        if (not isinstance(mid, str) or not mid or mid in targets
                 or selector.get('packages', []) != []):
             raise ValueError('invalid DLC target')
 
@@ -116,7 +121,34 @@ def validate_dlc_release(mod, meta, user):
             root = (target.mid if target.type == 'tc' else target.parent) if target else None
         if root != mod.parent:
             raise ValueError('invalid DLC target')
+        selector['version'] = normalize_dlc_target_version(selector.get('version'))
         targets.add(mid)
+
+
+def normalize_dlc_target_version(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('invalid DLC target version requirement')
+    value = ' '.join(value.split())
+    if not value or value.casefold() == 'any':
+        return None
+
+    terms = []
+    position = 0
+    while position < len(value):
+        match = _DLC_VERSION_TERM.match(value, position)
+        if not match or any(len(part) > 1 and part.startswith('0') and part.isdigit()
+                            for part in (match['pre'] or '').split('.')):
+            raise ValueError('invalid DLC target version requirement')
+        op = match['op'] or ''
+        terms.append(('==' if op == '=' else op) + match['version'])
+        position = match.end()
+
+    constraint = ' '.join(terms)
+    if len(constraint) > DLC_VERSION_LIMIT:
+        raise ValueError('DLC target version requirement exceeds 32 characters')
+    return constraint
 
 
 def validate_archive_sizes(meta):

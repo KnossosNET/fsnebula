@@ -150,7 +150,7 @@ class DlcCatalogTests(Base):
         self.assertFalse(self.post('release/preflight', self.release())['result'])
         self.publish(mid='tc-root')
         self.assertTrue(self.post('release/preflight', self.release(dependencies=[{'id': 'tc-root'}]))['result'])
-        for selectors in ([{'id': 'FS2'}], [{'id': 'missing'}], [{'id': 'tc-root', 'version': '1.0.0'}],
+        for selectors in ([{'id': 'FS2'}], [{'id': 'missing'}], [{'id': 'tc-root', 'version': '>=1.0.0 typo'}],
                           [{'id': 'tc-root', 'packages': ['core']}], [{'id': 'tc-root'}, {'id': 'tc-root'}]):
             with self.subTest(selectors=selectors):
                 self.assertFalse(self.post('release/preflight', self.release(dependencies=selectors))['result'])
@@ -161,6 +161,34 @@ class DlcCatalogTests(Base):
             meta = self.release()
             meta['packages'][0]['files'][0]['extractedsize'] = size
             self.assertFalse(self.post('release', meta)['result'])
+
+    def test_dlc_target_versions_round_trip_per_release(self):
+        self.assertTrue(self.mod(mid='retail-mod', kind='mod')['result'])
+        self.publish(mid='retail-mod')
+        self.assertTrue(self.mod()['result'])
+
+        for version, expression, expected in (
+            ('1.0.0', 'Any', None),
+            ('1.1.0', '== 1.0.0', '==1.0.0'),
+            ('2.0.0', '>=2.0.0 <3.0.0', '>=2.0.0 <3.0.0'),
+        ):
+            with self.subTest(expression=expression):
+                self.publish(version=version, dependencies=[{'id': 'retail-mod', 'version': expression}])
+                detail = client.get(f'/api/1/mod/json/sample-dlc/{version}').get_json()['mod']
+                self.assertEqual(detail['packages'][0]['dependencies'][0].get('version'), expected)
+
+        self.assertEqual([entry['compatibility'] for entry in read_catalog('repo_v2.json')['dlcs']], [
+            ['retail-mod'], ['retail-mod ==1.0.0'], ['retail-mod >=2.0.0 <3.0.0'],
+        ])
+        for invalid in ('>=2.0.0 || <3.0.0', '1.0', '01.0.0', '>=2.0.0-01', True,
+                        '>=1.0.0-' + 'a' * 30):
+            with self.subTest(invalid=invalid):
+                meta = self.release(version='9.0.0', dependencies=[{'id': 'retail-mod', 'version': invalid}])
+                self.assertFalse(self.post('release/preflight', meta)['result'])
+
+        update = self.release(version='2.0.0', dependencies=[{'id': 'retail-mod', 'version': 'any'}])
+        self.assertTrue(self.post('release/update', update)['result'])
+        self.assertEqual(read_catalog('repo_v2.json')['dlcs'][-1]['compatibility'], ['retail-mod'])
 
     def test_dlc_chunk_retry_and_tile_dimensions(self):
         def png(width, height):
