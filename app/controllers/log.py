@@ -32,7 +32,7 @@ def view_log(log_id):
 
     lexer = FsoLogLexer()
     formatter = pygments.formatters.get_formatter_by_name('html',
-        linenos='table', lineanchors=True, anchorlinenos=True)
+        linenos='table', lineanchors='True', anchorlinenos=True)
     content = pygments.highlight(log.content, lexer, formatter)
 
     return render_template('log.html.j2', uploaded=log.uploaded, content=content, css=formatter.get_style_defs())

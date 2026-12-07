@@ -183,7 +183,7 @@ class TemplateEscaping(Base):
         # The stylesheet comes from pygments, not from a user, and has to reach
         # the page unchanged. Same formatter options as app/controllers/log.py.
         css = pygments.formatters.get_formatter_by_name(
-            'html', linenos='table', lineanchors=True, anchorlinenos=True).get_style_defs()
+            'html', linenos='table', lineanchors='True', anchorlinenos=True).get_style_defs()
         self.assertIn(css, page)
 
     def test_mail_text_is_not_escaped(self):
