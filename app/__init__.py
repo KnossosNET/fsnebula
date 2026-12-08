@@ -8,6 +8,9 @@ from mongoengine import connect
 __all__ = {'app'}
 
 app = Flask(__name__)
+# Flask caps multipart text fields at 500 KB; Knossos uploads whole debug
+# logs as one. MongoDB can't store a document over 16 MB anyway.
+app.config['MAX_FORM_MEMORY_SIZE'] = 16 * 1024 * 1024
 app.config.from_envvar('NEBULA_SETTINGS')
 # Flask escapes by file ending and does not know ".html.j2". Escape
 # everything except the plain-text mail templates.
