@@ -27,7 +27,8 @@ class User(Document):
 
 class Dependency(EmbeddedDocument):
     id = StringField(required=True, max_length=120)
-    version = StringField(max_length=32)
+    # A 32-character compact DLC constraint can have up to five terms.
+    version = StringField(max_length=44)
     packages = ListField(StringField(max_length=120))
 
 

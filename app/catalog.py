@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from . import app
 from .filelock import storage_lock
-from .mod_metadata import DLC_TYPE, tag_string
+from .mod_metadata import DLC_TYPE, stored_dlc_target_version, tag_string
 from .models import Mod, ModRelease, UploadedFile
 
 
@@ -69,8 +69,12 @@ def _write_repo_v2(path):
             core = next((package for package in release.packages if package.name == 'core'), None)
             if core is None:
                 continue
-            entry['compatibility'] = list(dict.fromkeys(
-                f'{target.id} {target.version}' if target.version else target.id for target in core.dependencies))
+            selectors = {}
+            for target in core.dependencies:
+                requirement = stored_dlc_target_version(target.version)
+                selector = f'{target.id} && {requirement}' if requirement else target.id
+                selectors[selector] = None
+            entry['compatibility'] = list(selectors)
         catalog[groups[mod.type]].append(entry)
         indexed_ids.add(mod.mid)
 
