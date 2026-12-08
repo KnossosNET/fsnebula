@@ -29,7 +29,9 @@ def catalog_mirrors():
     mirrors = {}
     for kind, setting in (('main', 'DL_MIRRORS'), ('cold', 'COLD_MIRRORS')):
         configured = app.config.get(setting)
-        if not isinstance(configured, (list, tuple)) or not configured:
+        if not isinstance(configured, (list, tuple)):
+            raise ValueError('%s must be configured as a list of download mirrors' % setting)
+        if kind == 'main' and not configured:
             raise ValueError('%s must contain at least one download mirror' % setting)
         for url in configured:
             if not isinstance(url, str):

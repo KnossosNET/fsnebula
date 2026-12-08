@@ -228,14 +228,41 @@ class DlcCatalogTests(Base):
         self.assertEqual(models.ModRelease.objects.count(), 1)
         self.assertEqual(read_catalog('repo_v2.json')['dlcs'][0]['compatibility'], [])
 
+    def test_empty_cold_mirrors_publish_main_only(self):
+        with patch.dict(app.config, COLD_MIRRORS=[]):
+            self.assertTrue(self.mod()['result'])
+            self.publish()
+            catalog = read_catalog('repo_v2.json')
+            self.assertEqual(catalog['mirrors'], [
+                {'url': 'https://dl.example.invalid/storage', 'type': 'main'},
+            ])
+            self.assertEqual([entry['id'] for entry in catalog['dlcs']], ['sample-dlc'])
+
+            models.UploadedFile.objects.get(checksum=sha(self.archive)).update(set__storage='cold')
+            detail = client.get('/api/1/mod/json/sample-dlc/1.0.0').get_json()['mod']
+            urls = detail['packages'][0]['files'][0]['urls']
+            self.assertTrue(urls)
+            self.assertTrue(all(url.startswith('https://dl.example.invalid/storage/') for url in urls))
+
     def test_invalid_mirrors_leave_catalog_intact(self):
         generate_repo_v2()
         original = read_catalog('repo_v2.json')
-        for mirrors in ([], ['https://dl.example.invalid/storage/'], ['not-a-url']):
-            with patch.dict(app.config, COLD_MIRRORS=mirrors):
+        with patch.dict(app.config):
+            del app.config['COLD_MIRRORS']
+            with self.assertRaisesRegex(ValueError, 'COLD_MIRRORS must be configured'):
+                generate_repo_v2()
+        self.assertEqual(read_catalog('repo_v2.json'), original)
+
+        for setting, mirrors in (
+            ('DL_MIRRORS', []),
+            ('COLD_MIRRORS', 'https://cold.example.invalid'),
+            ('COLD_MIRRORS', ['https://dl.example.invalid/storage/']),
+            ('COLD_MIRRORS', ['not-a-url']),
+        ):
+            with self.subTest(setting=setting, mirrors=mirrors), patch.dict(app.config, {setting: mirrors}):
                 with self.assertRaises(ValueError):
                     generate_repo_v2()
-            self.assertEqual(read_catalog('repo_v2.json'), original)
+                self.assertEqual(read_catalog('repo_v2.json'), original)
 
     def test_seed_merges_legacy_keywords_and_filters(self):
         self.assertTrue(self.mod(mid='tag-mod', kind='mod', tags='Author tag')['result'])
