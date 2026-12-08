@@ -13,7 +13,7 @@ RETAIL_ROOT = 'FS2'
 DLC_TYPE = 'dlc'
 MAX_ARCHIVE_SIZE = 2**63 - 1
 MAX_TILE_SIZE = 307200
-DLC_VERSION_LIMIT = 32  # Dependency.version
+DLC_VERSION_COMPACT_LIMIT = 32
 _NUMBER = r'(?:0|[1-9][0-9]*)'
 _IDENTIFIERS = r'[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
 _VERSION = rf'{_NUMBER}\.{_NUMBER}\.{_NUMBER}(?:-(?P<pre>{_IDENTIFIERS}))?(?:\+{_IDENTIFIERS})?'
@@ -134,21 +134,32 @@ def normalize_dlc_target_version(value):
     if not value or value.casefold() == 'any':
         return None
 
+    parts = value.split('&&')
     terms = []
-    position = 0
-    while position < len(value):
-        match = _DLC_VERSION_TERM.match(value, position)
-        if not match or any(len(part) > 1 and part.startswith('0') and part.isdigit()
-                            for part in (match['pre'] or '').split('.')):
+    for part in parts:
+        part = part.strip()
+        matches = list(_DLC_VERSION_TERM.finditer(part))
+        if (not matches or (len(parts) > 1 and len(matches) != 1)
+                or sum(len(match[0]) for match in matches) != len(part)):
             raise ValueError('invalid DLC target version requirement')
-        op = match['op'] or ''
-        terms.append(('==' if op == '=' else op) + match['version'])
-        position = match.end()
+        for match in matches:
+            if any(len(item) > 1 and item.startswith('0') and item.isdigit()
+                   for item in (match['pre'] or '').split('.')):
+                raise ValueError('invalid DLC target version requirement')
+            op = match['op'] or ''
+            terms.append(('==' if op == '=' else op) + match['version'])
 
-    constraint = ' '.join(terms)
-    if len(constraint) > DLC_VERSION_LIMIT:
-        raise ValueError('DLC target version requirement exceeds 32 characters')
-    return constraint
+    if len(' '.join(terms)) > DLC_VERSION_COMPACT_LIMIT:
+        raise ValueError('DLC target version requirement exceeds 32 characters before adding &&')
+    return ' && '.join(terms)
+
+
+def stored_dlc_target_version(value):
+    try:
+        return normalize_dlc_target_version(value)
+    except ValueError:
+        # Keep malformed stored rules visible without failing an entire catalog or widening the match.
+        return value
 
 
 def validate_archive_sizes(meta):

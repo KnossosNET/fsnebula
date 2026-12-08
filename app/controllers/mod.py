@@ -15,7 +15,7 @@ from ..catalog import generate_repo_v2, write_catalog
 from ..filelock import storage_lock
 from ..helpers import verify_token, send_mail
 from ..mod_metadata import (
-    DLC_TYPE, TAG_TYPES, normalize_tags, reserved_mod_id, tag_string,
+    DLC_TYPE, TAG_TYPES, normalize_tags, reserved_mod_id, stored_dlc_target_version, tag_string,
     validate_archive_sizes, validate_dlc_id, validate_dlc_parent, validate_dlc_release, validate_dlc_tile
 )
 from ..models import (
@@ -1075,7 +1075,7 @@ def render_mod_list(mods, private=False, no_chksum=False, extra_cond=None, inclu
                 for dep in pkg.dependencies:
                     pmeta['dependencies'].append({
                         'id': dep.id,
-                        'version': dep.version,
+                        'version': stored_dlc_target_version(dep.version) if mod.type == DLC_TYPE else dep.version,
                         'packages': dep.packages
                     })
 
